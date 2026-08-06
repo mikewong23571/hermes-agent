@@ -2989,6 +2989,18 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 tool_request_middleware_trace=list(_tool_middleware_trace),
             )
+            if function_name == "$web_search":
+                try:
+                    from agent.transports.chat_completions import _kimi_prefers_native_web_search
+
+                    dispatch_kwargs["allow_kimi_native_web_search"] = (
+                        _kimi_prefers_native_web_search(
+                            model=getattr(agent, "model", ""),
+                            base_url=getattr(agent, "base_url", ""),
+                        )
+                    )
+                except Exception:
+                    dispatch_kwargs["allow_kimi_native_web_search"] = False
             if skip_tool_execution_middleware:
                 dispatch_kwargs["skip_tool_execution_middleware"] = True
             return _ra().handle_function_call(

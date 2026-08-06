@@ -1,0 +1,7 @@
+name: web-kimi
+version: 1.0.0
+description: "Kimi native Web Search — delegates to Moonshot's $web_search builtin function. Requires a Kimi / Moonshot credential and web.search_backend: kimi."
+author: NousResearch
+kind: backend
+provides_web_providers:
+  - kimi

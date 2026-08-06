@@ -1109,6 +1109,7 @@ def handle_function_call(
     tool_request_middleware_trace: Optional[List[Dict[str, Any]]] = None,
     enabled_toolsets: Optional[List[str]] = None,
     disabled_toolsets: Optional[List[str]] = None,
+    allow_kimi_native_web_search: bool = False,
 ) -> str:
     """
     Main function call dispatcher that routes calls to the tool registry.
@@ -1134,6 +1135,17 @@ def handle_function_call(
     Returns:
         Function result as a JSON string.
     """
+    # Kimi's `$web_search` is a provider-executed builtin exposed through the
+    # Chat Completions tool-call loop. Its arguments must be echoed verbatim so
+    # Kimi can execute the search server-side. This reserved name is accepted
+    # only when the active agent invocation explicitly authorized it and the
+    # normal `web_search` capability was granted to the session; direct or
+    # hallucinated `$web_search` calls therefore remain unavailable.
+    if function_name == "$web_search":
+        if not allow_kimi_native_web_search or not enabled_tools or "web_search" not in enabled_tools:
+            return json.dumps({"error": "$web_search is not available in this session."})
+        return json.dumps(function_args if isinstance(function_args, dict) else {}, ensure_ascii=False)
+
     # Coerce string arguments to their schema-declared types (e.g. "42"→42)
     function_args = coerce_tool_args(function_name, function_args)
     if not isinstance(function_args, dict):

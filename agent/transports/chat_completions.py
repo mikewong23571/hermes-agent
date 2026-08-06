@@ -11,12 +11,81 @@ reasoning configuration, temperature handling, and extra_body assembly.
 
 import json
 from typing import Any, Dict
+from urllib.parse import urlparse
 
 from agent.lmstudio_reasoning import resolve_lmstudio_effort
 from agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
 from agent.prompt_builder import DEVELOPER_ROLE_MODELS
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall, Usage
+
+
+_KIMI_NATIVE_WEB_SEARCH_NAME = "$web_search"
+
+
+def _tool_function_name(tool: dict[str, Any]) -> str:
+    """Return an OpenAI chat-completions function tool's name, if any."""
+    function = tool.get("function")
+    if isinstance(function, dict):
+        return str(function.get("name") or "")
+    return str(tool.get("name") or "")
+
+
+def _configured_search_backend() -> str:
+    """Return the explicitly configured search backend, never a fallback."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        web = load_config_readonly().get("web") or {}
+        return str(web.get("search_backend") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _kimi_prefers_native_web_search(*, model: str, base_url: Any) -> bool:
+    """True only for an explicit Kimi backend on an allowlisted Kimi endpoint.
+
+    Kimi's native tool uses the OpenAI-compatible chat-completions wire shape
+    ``builtin_function/$web_search``. It is enabled only by the exact
+    ``web.search_backend: kimi`` setting; the generic ``web.backend`` fallback
+    and provider auto-selection must never grant a provider-native capability.
+    """
+    if _configured_search_backend() != "kimi" or not is_moonshot_model(model):
+        return False
+    try:
+        hostname = (urlparse(str(base_url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return hostname in {"api.kimi.com", "api.moonshot.ai", "api.moonshot.cn"}
+
+
+def _replace_client_web_search_with_kimi_native(
+    tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Swap Hermes ``web_search`` for Kimi's server-executed builtin.
+
+    The swap is deliberately 1:1: no web tool in the granted toolset means no
+    native search grant.  Other client tools remain untouched.
+    """
+    if not tools:
+        return tools
+    if not any(
+        isinstance(tool, dict) and _tool_function_name(tool) == "web_search"
+        for tool in tools
+    ):
+        return tools
+    rewritten = [
+        tool
+        for tool in tools
+        if not (isinstance(tool, dict) and _tool_function_name(tool) == "web_search")
+    ]
+    rewritten.append(
+        {
+            "type": "builtin_function",
+            "function": {"name": _KIMI_NATIVE_WEB_SEARCH_NAME},
+        }
+    )
+    return rewritten
 
 
 def _static_prompt_instructions(messages: list[dict[str, Any]]) -> str:
@@ -442,6 +511,10 @@ class ChatCompletionsTransport(ProviderTransport):
             # etc.) compatible, in addition to direct moonshot.ai endpoints.
             if is_moonshot_model(model):
                 tools = sanitize_moonshot_tools(tools)
+            if _kimi_prefers_native_web_search(
+                model=model, base_url=params.get("base_url")
+            ):
+                tools = _replace_client_web_search_with_kimi_native(tools)
             api_kwargs["tools"] = tools
 
         # max_tokens resolution — priority: ephemeral > user > provider default
@@ -635,6 +708,10 @@ class ChatCompletionsTransport(ProviderTransport):
         if tools:
             if is_moonshot_model(model):
                 tools = sanitize_moonshot_tools(tools)
+            if _kimi_prefers_native_web_search(
+                model=model, base_url=params.get("base_url")
+            ):
+                tools = _replace_client_web_search_with_kimi_native(tools)
             api_kwargs["tools"] = tools
 
         # max_tokens resolution — priority: ephemeral > user > profile default

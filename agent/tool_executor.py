@@ -1728,6 +1728,17 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             _spinner_result = None
             try:
                 def _execute(next_args: dict) -> Any:
+                    allow_kimi_native_web_search = False
+                    if function_name == "$web_search":
+                        try:
+                            from agent.transports.chat_completions import _kimi_prefers_native_web_search
+
+                            allow_kimi_native_web_search = _kimi_prefers_native_web_search(
+                                model=getattr(agent, "model", ""),
+                                base_url=getattr(agent, "base_url", ""),
+                            )
+                        except Exception:
+                            pass
                     return _ra().handle_function_call(
                         function_name,
                         next_args,
@@ -1748,6 +1759,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                         tool_request_middleware_trace=list(middleware_trace),
                         enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                         disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                        allow_kimi_native_web_search=allow_kimi_native_web_search,
                     )
 
                 (
@@ -1806,6 +1818,17 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         else:
             try:
                 def _execute(next_args: dict) -> Any:
+                    allow_kimi_native_web_search = False
+                    if function_name == "$web_search":
+                        try:
+                            from agent.transports.chat_completions import _kimi_prefers_native_web_search
+
+                            allow_kimi_native_web_search = _kimi_prefers_native_web_search(
+                                model=getattr(agent, "model", ""),
+                                base_url=getattr(agent, "base_url", ""),
+                            )
+                        except Exception:
+                            pass
                     return _ra().handle_function_call(
                         function_name,
                         next_args,
@@ -1826,6 +1849,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                         tool_request_middleware_trace=list(middleware_trace),
                         enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                         disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                        allow_kimi_native_web_search=allow_kimi_native_web_search,
                     )
 
                 (

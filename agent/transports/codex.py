@@ -61,6 +61,39 @@ def _xai_prefers_native_web_search() -> bool:
         return True
 
 
+def _configured_search_backend() -> str:
+    """Return the explicitly configured search backend, never a fallback."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        web = load_config_readonly().get("web") or {}
+        return str(web.get("search_backend") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _codex_prefers_native_web_search() -> bool:
+    """True only for the exact ``web.search_backend: openai-codex`` setting."""
+    return _configured_search_backend() == "openai-codex"
+
+
+def _replace_client_web_search_with_responses_native(
+    response_tools: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Swap a granted Hermes client search function for Responses native search."""
+    if not any(
+        isinstance(tool, dict) and tool.get("name") == "web_search"
+        for tool in response_tools
+    ):
+        return response_tools
+    rewritten = [
+        tool for tool in response_tools
+        if not (isinstance(tool, dict) and tool.get("name") == "web_search")
+    ]
+    rewritten.append({"type": "web_search"})
+    return rewritten
+
+
 def _rename_client_web_search_for_xai(response_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Rename client ``web_search`` → alias so xAI won't hijack it server-side."""
     rewritten: List[Dict[str, Any]] = []
@@ -313,6 +346,19 @@ class ResponsesApiTransport(ProviderTransport):
                     response_tools = filtered
                 else:
                     response_tools = _rename_client_web_search_for_xai(response_tools)
+
+        # OpenAI/Codex native search is opt-in through the explicitly selected
+        # `openai-codex` web backend. Do not grant it merely because a Codex
+        # model is active: profiles may intentionally use an independent
+        # Hermes search provider instead.
+        if (
+            is_codex_backend
+            and response_tools
+            and _codex_prefers_native_web_search()
+        ):
+            response_tools = _replace_client_web_search_with_responses_native(
+                response_tools
+            )
 
         # ``tools`` MUST be omitted entirely when there are no functions to
         # expose: the openai SDK's ``responses.stream()`` / ``responses.parse()``
