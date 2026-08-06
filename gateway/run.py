@@ -693,6 +693,45 @@ def _resolve_progress_thread_id(
     return None
 
 
+def _progress_reply_in_thread_for(platform: Any, adapter: Any) -> bool:
+    """Return whether progress/status bubbles may synthesize a reply thread.
+
+    Platforms whose final reply nests under the triggering post need progress
+    bubbles in that same thread; platforms whose final reply posts flat must
+    keep progress flat too, or one turn splits across two surfaces (progress
+    in a synthetic thread, the answer flat in the channel).
+
+    - Slack honours ``platforms.slack.extra.reply_in_thread`` (#18859); the
+      relay lane resolves the mode on the adapter itself.
+    - Mattermost only synthesizes a thread in ``reply_mode="thread"``;
+      "preserve"/"off" post top-level replies flat, so progress must stay
+      flat for top-level messages too.
+    """
+    platform_value = getattr(platform, "value", platform)
+    platform_key = str(platform_value or "").lower()
+    if adapter is None:
+        return True
+    if platform_key == "slack":
+        try:
+            # Relay lane: the adapter owns mode resolution (nested
+            # platforms.relay.extra.slack subset with flat-key fallback).
+            # Native lane: read the flat extra as before.
+            mode_fn = getattr(adapter, "_effective_reply_in_thread", None)
+            if callable(mode_fn):
+                return bool(mode_fn())
+            return bool(adapter.config.extra.get("reply_in_thread", True))
+        except Exception:
+            return True
+    if platform_key == "mattermost":
+        try:
+            reply_mode = str(getattr(adapter, "_reply_mode", "") or "").strip().lower()
+            if reply_mode:
+                return reply_mode == "thread"
+        except Exception:
+            return True
+    return True
+
+
 def _has_platform_display_override(user_config: dict, platform_key: str, setting: str) -> bool:
     """Return True when display.platforms.<platform> explicitly sets setting."""
     display = user_config.get("display") if isinstance(user_config, dict) else None
@@ -24322,36 +24361,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         #   DM topic lanes require both thread metadata and a reply anchor
         # - Feishu only honors reply_in_thread when sending a reply, so topic
         #   progress uses the triggering event message as the reply target
+        # - Mattermost only synthesizes a progress thread in reply_mode="thread";
+        #   "preserve"/"off" keep top-level progress flat like the final reply
         # - Other platforms should use explicit source.thread_id only
         #
-        # Slack honours platforms.slack.extra.reply_in_thread=false: if the
-        # user has opted out of threaded replies, don't synthesise a thread
-        # for progress messages either — the very first progress message
-        # would otherwise create a thread that all subsequent replies
-        # (including the final answer) would inherit (#18859).
+        # Slack honours platforms.slack.extra.reply_in_thread=false and
+        # Mattermost honours reply_mode != "thread": if the user has opted out
+        # of threaded replies, don't synthesise a thread for progress messages
+        # either — the very first progress message would otherwise create a
+        # thread that all subsequent replies (including the final answer)
+        # would inherit (#18859), or split one turn across two surfaces.
         _progress_reply_in_thread = True
-        if source.platform == Platform.SLACK:
-            _slack_adapter_for_progress = self._adapter_for_source(source)
-            if _slack_adapter_for_progress is not None:
-                try:
-                    # Relay lane: the adapter owns mode resolution (nested
-                    # platforms.relay.extra.slack subset with flat-key
-                    # fallback). Native lane: read the flat extra as before.
-                    _mode_fn = getattr(
-                        _slack_adapter_for_progress,
-                        "_effective_reply_in_thread",
-                        None,
-                    )
-                    if callable(_mode_fn):
-                        _progress_reply_in_thread = bool(_mode_fn())
-                    else:
-                        _progress_reply_in_thread = bool(
-                            _slack_adapter_for_progress.config.extra.get(
-                                "reply_in_thread", True
-                            )
-                        )
-                except Exception:
-                    _progress_reply_in_thread = True
+        if source.platform in (Platform.SLACK, Platform.MATTERMOST):
+            _progress_reply_in_thread = _progress_reply_in_thread_for(
+                source.platform,
+                self._adapter_for_source(source),
+            )
         _progress_thread_id = _resolve_progress_thread_id(
             source.platform, source.thread_id, event_message_id,
             reply_in_thread=_progress_reply_in_thread,

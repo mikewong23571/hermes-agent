@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch, AsyncMock
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import MessageType
 from gateway.run import (
+    _progress_reply_in_thread_for,
     _resolve_gateway_display_bool,
     _resolve_progress_thread_id,
 )
@@ -20,6 +21,58 @@ class TestMattermostProgressThreadRouting:
             source_thread_id=None,
             event_message_id="top_post_123",
         ) == "top_post_123"
+
+    @staticmethod
+    def _adapter_with_reply_mode(reply_mode):
+        adapter = MagicMock()
+        adapter._reply_mode = reply_mode
+        return adapter
+
+    def test_thread_mode_allows_synthetic_progress_thread(self):
+        adapter = self._adapter_with_reply_mode("thread")
+        assert _progress_reply_in_thread_for(Platform.MATTERMOST, adapter) is True
+        assert _resolve_progress_thread_id(
+            Platform.MATTERMOST,
+            source_thread_id=None,
+            event_message_id="top_post_123",
+            reply_in_thread=_progress_reply_in_thread_for(Platform.MATTERMOST, adapter),
+        ) == "top_post_123"
+
+    def test_preserve_mode_keeps_top_level_progress_flat(self):
+        """Preserve mode posts the final reply flat; progress must not open a
+        synthetic thread under the user's post or the turn splits across two
+        surfaces."""
+        adapter = self._adapter_with_reply_mode("preserve")
+        assert _progress_reply_in_thread_for(Platform.MATTERMOST, adapter) is False
+        assert _resolve_progress_thread_id(
+            Platform.MATTERMOST,
+            source_thread_id=None,
+            event_message_id="top_post_123",
+            reply_in_thread=_progress_reply_in_thread_for(Platform.MATTERMOST, adapter),
+        ) is None
+
+    def test_preserve_mode_keeps_explicit_thread_progress_threaded(self):
+        """Inside a user-created thread, preserve mode still threads progress."""
+        adapter = self._adapter_with_reply_mode("preserve")
+        assert _resolve_progress_thread_id(
+            Platform.MATTERMOST,
+            source_thread_id="thread_root_1",
+            event_message_id="reply_post_9",
+            reply_in_thread=_progress_reply_in_thread_for(Platform.MATTERMOST, adapter),
+        ) == "thread_root_1"
+
+    def test_off_mode_keeps_top_level_progress_flat(self):
+        adapter = self._adapter_with_reply_mode("off")
+        assert _progress_reply_in_thread_for(Platform.MATTERMOST, adapter) is False
+        assert _resolve_progress_thread_id(
+            Platform.MATTERMOST,
+            source_thread_id=None,
+            event_message_id="top_post_123",
+            reply_in_thread=_progress_reply_in_thread_for(Platform.MATTERMOST, adapter),
+        ) is None
+
+    def test_missing_adapter_defaults_to_threaded(self):
+        assert _progress_reply_in_thread_for(Platform.MATTERMOST, None) is True
 
 
 class TestMattermostDisplayHygiene:
