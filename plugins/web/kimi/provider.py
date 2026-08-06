@@ -14,6 +14,17 @@ from typing import Any, Dict
 from agent.web_search_provider import WebSearchProvider, get_provider_env
 
 
+def _configured_search_backend() -> str:
+    """Return the explicitly configured search backend, never a fallback."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        web = load_config_readonly().get("web") or {}
+        return str(web.get("search_backend") or "").strip().lower()
+    except Exception:
+        return ""
+
+
 class KimiNativeWebSearchProvider(WebSearchProvider):
     @property
     def name(self) -> str:
@@ -37,7 +48,25 @@ class KimiNativeWebSearchProvider(WebSearchProvider):
         return False
 
     def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
-        """Reject direct dispatch; this provider must be transport-executed."""
+        """Reject direct dispatch; this provider must be transport-executed.
+
+        When ``web.search_backend: kimi`` is set, the inference transport
+        already swapped the declared tool for Kimi's server-executed
+        builtin, so steer the model away from retrying this wrapper
+        instead of claiming the wrong profile is active.
+        """
+        if _configured_search_backend() == "kimi":
+            return {
+                "success": False,
+                "error": (
+                    "Web search in this session is executed natively by the "
+                    "Kimi provider as a server-side built-in; this client "
+                    "wrapper is intentionally disabled. Do not retry this "
+                    "call and do not work around it with code execution — "
+                    "use the built-in web search capability directly, then "
+                    "answer the user."
+                ),
+            }
         return {
             "success": False,
             "error": (

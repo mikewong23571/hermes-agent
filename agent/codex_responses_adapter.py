@@ -538,6 +538,36 @@ def _chat_messages_to_responses_input(
                                 seen_item_ids.add(item_id)
                             has_codex_reasoning = True
 
+                # Replay server-executed native web search records from
+                # previous turns (captured by _normalize_codex_response).
+                # The store=False backend only knows what we resend, and
+                # the model's replayed answer may reference a search it
+                # ran earlier — Codex CLI replays these items verbatim for
+                # the same reason.
+                codex_web_search_items = msg.get("codex_web_search_items")
+                if isinstance(codex_web_search_items, list):
+                    for ws_item in codex_web_search_items:
+                        if not isinstance(ws_item, dict):
+                            continue
+                        if ws_item.get("type") != "web_search_call":
+                            continue
+                        replay_ws_item: Dict[str, Any] = {"type": "web_search_call"}
+                        ws_id = ws_item.get("id")
+                        if isinstance(ws_id, str) and ws_id.strip():
+                            stripped_ws_id = ws_id.strip()
+                            if stripped_ws_id in seen_item_ids:
+                                continue
+                            seen_item_ids.add(stripped_ws_id)
+                            if len(stripped_ws_id) <= _MAX_RESPONSES_ITEM_ID_LENGTH:
+                                replay_ws_item["id"] = stripped_ws_id
+                        ws_status = ws_item.get("status")
+                        if isinstance(ws_status, str) and ws_status.strip():
+                            replay_ws_item["status"] = ws_status.strip()
+                        ws_action = ws_item.get("action")
+                        if isinstance(ws_action, dict):
+                            replay_ws_item["action"] = ws_action
+                        items.append(replay_ws_item)
+
                 # Replay exact assistant message items (with id/phase) from
                 # previous turns so the API can maintain prefix-cache hits.
                 # OpenAI docs: "preserve and resend phase on all assistant
@@ -867,6 +897,30 @@ def _preflight_codex_input_items(
             if isinstance(phase, str) and phase.strip():
                 normalized_item["phase"] = phase.strip()
             normalized.append(normalized_item)
+            continue
+
+        if item_type == "web_search_call":
+            # Provider-executed native search record replayed from a prior
+            # turn (emitted by _chat_messages_to_responses_input from the
+            # captured codex_web_search_items).  The provider owns the
+            # execution; the item is opaque context, so pass the wire
+            # fields through rather than rejecting the shape.
+            ws_item: Dict[str, Any] = {"type": "web_search_call"}
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id.strip():
+                stripped_id = item_id.strip()
+                if stripped_id in seen_ids:
+                    continue
+                seen_ids.add(stripped_id)
+                if len(stripped_id) <= _MAX_RESPONSES_ITEM_ID_LENGTH:
+                    ws_item["id"] = stripped_id
+            status = item.get("status")
+            if isinstance(status, str) and status.strip():
+                ws_item["status"] = status.strip().lower()
+            action = item.get("action")
+            if isinstance(action, dict):
+                ws_item["action"] = action
+            normalized.append(ws_item)
             continue
 
         role = item.get("role")
@@ -1294,6 +1348,7 @@ def _normalize_codex_response(
     reasoning_parts: List[str] = []
     reasoning_items_raw: List[Dict[str, Any]] = []
     message_items_raw: List[Dict[str, Any]] = []
+    web_search_items_raw: List[Dict[str, Any]] = []
     tool_calls: List[Any] = []
     has_incomplete_items = response_status in {"queued", "in_progress", "incomplete"}
     saw_streaming_or_item_incomplete = response_status in {"queued", "in_progress"}
@@ -1416,6 +1471,34 @@ def _normalize_codex_response(
                             raw_summary.append({"type": "summary_text", "text": text})
                     raw_item["summary"] = raw_summary
                 reasoning_items_raw.append(raw_item)
+        elif item_type == "web_search_call":
+            # Server-executed native web search (Codex ``openai-codex``
+            # backend or xAI native search).  The provider ran the search
+            # itself, so there is nothing to dispatch client-side — but
+            # the item must be captured for replay: the backend runs
+            # store=False with full-input replay, so a search record that
+            # is dropped here vanishes from every subsequent turn even
+            # though the model's answer may reference it.  Codex CLI
+            # replays these items verbatim for the same reason.
+            raw_ws_item: Dict[str, Any] = {"type": "web_search_call"}
+            ws_id = getattr(item, "id", None)
+            if isinstance(ws_id, str) and ws_id:
+                raw_ws_item["id"] = ws_id
+            if item_status:
+                raw_ws_item["status"] = item_status
+            ws_action = getattr(item, "action", None)
+            if isinstance(ws_action, dict):
+                raw_ws_item["action"] = dict(ws_action)
+            elif ws_action is not None and hasattr(ws_action, "model_dump"):
+                # SDK-typed action object — flatten to plain JSON-safe dict
+                # so the history message stays serializable for state.db.
+                try:
+                    dumped_action = ws_action.model_dump(mode="json", exclude_none=True)
+                except Exception:
+                    dumped_action = None
+                if isinstance(dumped_action, dict):
+                    raw_ws_item["action"] = dumped_action
+            web_search_items_raw.append(raw_ws_item)
         elif item_type == "function_call":
             if item_status in {"queued", "in_progress", "incomplete"}:
                 continue
@@ -1549,6 +1632,7 @@ def _normalize_codex_response(
         reasoning_details=None,
         codex_reasoning_items=reasoning_items_raw or None,
         codex_message_items=message_items_raw or None,
+        codex_web_search_items=web_search_items_raw or None,
     )
 
     if tool_calls:

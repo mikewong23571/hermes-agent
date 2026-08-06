@@ -487,3 +487,178 @@ def _xai_reasoning_only_response(reasoning_text):
             )
         ],
     )
+
+
+# ---------------------------------------------------------------------------
+# Server-executed native web search (Codex ``openai-codex`` backend / xAI
+# native search).  ``web_search_call`` output items are provider-run: they
+# must not become client tool calls, must not flip the incomplete verdict,
+# and must be captured + replayed so the store=False backend keeps the
+# search record across turns (Codex CLI replays them verbatim).
+# ---------------------------------------------------------------------------
+
+
+def _web_search_response(*, ws_status="completed"):
+    return SimpleNamespace(
+        status="completed",
+        output=[
+            SimpleNamespace(
+                type="web_search_call",
+                id="ws_abc123",
+                status=ws_status,
+                action={"type": "search", "query": "hermes agent"},
+            ),
+            SimpleNamespace(
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[SimpleNamespace(type="output_text", text="Here is what I found.")],
+            ),
+        ],
+    )
+
+
+def test_normalize_captures_web_search_call_without_tool_calls_or_incomplete():
+    msg, finish_reason = _normalize_codex_response(_web_search_response())
+
+    assert finish_reason == "stop"
+    assert msg.tool_calls == []
+    assert msg.content == "Here is what I found."
+    assert msg.codex_web_search_items == [
+        {
+            "type": "web_search_call",
+            "id": "ws_abc123",
+            "status": "completed",
+            "action": {"type": "search", "query": "hermes agent"},
+        }
+    ]
+
+
+def test_normalize_web_search_call_in_progress_status_does_not_flip_incomplete():
+    # xAI routinely leaves server-side search items at in_progress even when
+    # response.status is completed — the per-item status is not reconciled.
+    msg, finish_reason = _normalize_codex_response(_web_search_response(ws_status="in_progress"))
+
+    assert finish_reason == "stop"
+    assert msg.tool_calls == []
+    assert msg.codex_web_search_items[0]["status"] == "in_progress"
+
+
+def test_normalize_web_search_call_flattens_sdk_typed_action():
+    class _TypedAction:
+        def model_dump(self, **_kwargs):
+            return {"type": "search", "query": "typed query"}
+
+    response = SimpleNamespace(
+        status="completed",
+        output=[
+            SimpleNamespace(
+                type="web_search_call",
+                id="ws_typed",
+                status="completed",
+                action=_TypedAction(),
+            ),
+            SimpleNamespace(
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[SimpleNamespace(type="output_text", text="done")],
+            ),
+        ],
+    )
+
+    msg, finish_reason = _normalize_codex_response(response)
+
+    assert finish_reason == "stop"
+    assert msg.codex_web_search_items == [
+        {
+            "type": "web_search_call",
+            "id": "ws_typed",
+            "status": "completed",
+            "action": {"type": "search", "query": "typed query"},
+        }
+    ]
+
+
+def test_replay_emits_captured_web_search_call_items():
+    items = _chat_messages_to_responses_input([
+        {"role": "user", "content": "Search for news."},
+        {
+            "role": "assistant",
+            "content": "Here is what I found.",
+            "codex_web_search_items": [
+                {
+                    "type": "web_search_call",
+                    "id": "ws_abc123",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "news"},
+                }
+            ],
+        },
+    ])
+
+    ws_items = [item for item in items if item.get("type") == "web_search_call"]
+    assert ws_items == [
+        {
+            "type": "web_search_call",
+            "id": "ws_abc123",
+            "status": "completed",
+            "action": {"type": "search", "query": "news"},
+        }
+    ]
+    # The search record precedes the assistant text it informed, matching
+    # the original output order (web_search_call -> message).
+    assert items.index(ws_items[0]) < items.index(
+        next(item for item in items if item.get("role") == "assistant")
+    )
+
+
+def test_replay_dedupes_web_search_call_ids_and_drops_oversized_id():
+    oversized = "ws_" + "x" * 400
+    items = _chat_messages_to_responses_input([
+        {"role": "user", "content": "Search."},
+        {
+            "role": "assistant",
+            "content": "",
+            "codex_web_search_items": [
+                {"type": "web_search_call", "id": "ws_same", "status": "completed"},
+                {"type": "web_search_call", "id": "ws_same", "status": "completed"},
+                {"type": "web_search_call", "id": oversized, "status": "completed"},
+                {"type": "web_search_call", "status": "completed"},
+            ],
+        },
+    ])
+
+    ws_items = [item for item in items if item.get("type") == "web_search_call"]
+    assert len(ws_items) == 3
+    assert ws_items[0]["id"] == "ws_same"
+    assert "id" not in ws_items[1]  # oversized id dropped, item kept
+    assert "id" not in ws_items[2]  # no id to begin with
+
+
+def test_preflight_passes_replayed_web_search_call_input_item_through():
+    kwargs = _preflight_codex_api_kwargs(
+        {
+            "model": "gpt-5.5",
+            "instructions": "You are Hermes.",
+            "input": [
+                {"role": "user", "content": "Search for news."},
+                {
+                    "type": "web_search_call",
+                    "id": "ws_abc123",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "news"},
+                },
+                {"role": "assistant", "content": "Here is what I found."},
+            ],
+            "store": False,
+        }
+    )
+
+    ws_item = next(item for item in kwargs["input"] if item.get("type") == "web_search_call")
+    assert ws_item == {
+        "type": "web_search_call",
+        "id": "ws_abc123",
+        "status": "completed",
+        "action": {"type": "search", "query": "news"},
+    }

@@ -1790,6 +1790,55 @@ def convert_tools_to_anthropic(tools: List[Dict]) -> List[Dict]:
     return result
 
 
+_KIMI_ANTHROPIC_WEB_SEARCH_TYPE = "web_search_20250305"
+
+
+def _kimi_anthropic_prefers_native_web_search(*, model: str, base_url: Any) -> bool:
+    """True only for an explicit Kimi backend on an allowlisted Kimi endpoint.
+
+    Same gate as the chat-completions route
+    (``transports.chat_completions._kimi_prefers_native_web_search``):
+    ``web.search_backend: kimi`` + Moonshot model + Kimi-owned hostname.
+    Imported lazily so this adapter never pays the transport import cost
+    and no import cycle can form.
+    """
+    from agent.transports.chat_completions import _kimi_prefers_native_web_search
+
+    return _kimi_prefers_native_web_search(model=model, base_url=base_url)
+
+
+def _replace_client_web_search_with_kimi_server_tool(
+    tools: Optional[List[Dict]],
+) -> Optional[List[Dict]]:
+    """Swap a converted Hermes ``web_search`` for the Anthropic server tool.
+
+    Kimi's Anthropic-compatible endpoints natively execute the Anthropic
+    server tool ``web_search_20250305``: the server runs the search itself
+    and returns ``server_tool_use`` + ``web_search_tool_result`` blocks, so
+    the client must declare the server tool instead of the client-executed
+    ``web_search`` and must NOT execute anything for those blocks.
+
+    The swap is deliberately 1:1: no web tool in the granted toolset means
+    no native search grant.  Other client tools remain untouched.
+    """
+    if not tools:
+        return tools
+    if not any(
+        isinstance(tool, dict) and tool.get("name") == "web_search"
+        for tool in tools
+    ):
+        return tools
+    rewritten = [
+        tool
+        for tool in tools
+        if not (isinstance(tool, dict) and tool.get("name") == "web_search")
+    ]
+    rewritten.append(
+        {"type": _KIMI_ANTHROPIC_WEB_SEARCH_TYPE, "name": "web_search"}
+    )
+    return rewritten
+
+
 def _image_source_from_openai_url(url: str) -> Dict[str, str]:
     """Convert an OpenAI-style image URL/data URL into Anthropic image source."""
     url = str(url or "").strip()
@@ -2028,6 +2077,31 @@ def _sanitize_replay_block(b: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if btype == "image":
         src = b.get("source")
         return {"type": "image", "source": src} if isinstance(src, dict) else None
+    if btype == "server_tool_use":
+        # Server-executed tool call (e.g. Kimi's native web_search_20250305):
+        # the provider already ran the search, so the block is replayed
+        # verbatim as conversation context — never executed client-side.
+        out = {
+            "type": "server_tool_use",
+            "id": b.get("id", ""),
+            "name": b.get("name", ""),
+            "input": b.get("input", {}),
+        }
+        if isinstance(b.get("cache_control"), dict):
+            out["cache_control"] = b["cache_control"]
+        return out
+    if btype == "web_search_tool_result":
+        # Server-side search result pairs with the server_tool_use above.
+        # ``content`` may carry encrypted result payloads — pass through
+        # as-is; only the provider can read them.
+        out = {
+            "type": "web_search_tool_result",
+            "tool_use_id": b.get("tool_use_id", ""),
+            "content": b.get("content"),
+        }
+        if isinstance(b.get("cache_control"), dict):
+            out["cache_control"] = b["cache_control"]
+        return out
     # Unknown/unsupported block type on the input path — drop rather than risk
     # another "Extra inputs are not permitted".
     return None
@@ -2053,8 +2127,9 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
     """
     content = m.get("content", "")
     # Anthropic interleaved-thinking fast path: when this turn carries a
-    # verbatim, order-preserving block list (set by normalize_response only
-    # for turns that interleave SIGNED thinking with tool_use), replay it.
+    # verbatim, order-preserving block list (set by normalize_response for
+    # turns that interleave SIGNED thinking with tool_use, or that carry
+    # server-executed tool blocks like Kimi's native web search), replay it.
     # Each block is run through _sanitize_replay_block to strip output-only
     # SDK fields (parsed_output, caller, citations=None, …) that the Messages
     # INPUT schema forbids — replaying them verbatim caused HTTP 400 "Extra
@@ -2861,6 +2936,15 @@ def build_anthropic_kwargs(
         messages, base_url=base_url, model=model
     )
     anthropic_tools = convert_tools_to_anthropic(tools) if tools else []
+
+    # Kimi endpoints natively execute the Anthropic server tool
+    # ``web_search_20250305``; swap the client-executed ``web_search`` for
+    # the server declaration only under the explicit opt-in gate (same
+    # security posture as the chat-completions route, commit 18afb54b6).
+    if _kimi_anthropic_prefers_native_web_search(model=model, base_url=base_url):
+        anthropic_tools = _replace_client_web_search_with_kimi_server_tool(
+            anthropic_tools
+        )
 
     # Nous Portal routes on its own catalog ids (``anthropic/claude-opus-4.8``);
     # normalizing to the bare Anthropic slug would make the model unresolvable

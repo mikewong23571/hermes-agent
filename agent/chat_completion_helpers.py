@@ -1564,6 +1564,14 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     if codex_message_items:
         msg["codex_message_items"] = codex_message_items
 
+    # Codex Responses API: preserve server-executed native web search
+    # records so follow-up turns can replay them — the backend runs
+    # store=False, so unreplayed search items vanish from the model's
+    # view of the conversation.
+    codex_web_search_items = getattr(assistant_message, "codex_web_search_items", None)
+    if codex_web_search_items:
+        msg["codex_web_search_items"] = codex_web_search_items
+
     if assistant_tool_calls:
         tool_calls = []
         for tool_call in assistant_tool_calls:
@@ -2134,7 +2142,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
             # timestamp (preserved on gateway user replay entries for the
             # stale-confirmation expiry check — #47868 rejection class),
             # and every Hermes-internal underscore-prefixed scaffolding key.
-            for schema_foreign in ("tool_name", "codex_reasoning_items", "codex_message_items", "timestamp"):
+            for schema_foreign in ("tool_name", "codex_reasoning_items", "codex_message_items", "codex_web_search_items", "timestamp"):
                 api_msg.pop(schema_foreign, None)
             # api_content (the persist-what-you-send sidecar) carries the
             # exact bytes every main-loop call sent for this message —

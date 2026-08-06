@@ -45,7 +45,7 @@ class TestSanitizeReplayBlock:
 
 
     def test_unknown_type_dropped(self):
-        assert _sanitize_replay_block({"type": "server_tool_use", "foo": 1}) is None
+        assert _sanitize_replay_block({"type": "future_sdk_block", "foo": 1}) is None
 
 
 class TestContentPartConversion:

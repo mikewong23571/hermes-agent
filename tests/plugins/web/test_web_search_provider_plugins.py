@@ -80,6 +80,10 @@ class TestBundledPluginsRegister:
             "ddgs",
             "exa",
             "firecrawl",
+            # kimi / openai-codex: transport-executed native-search markers
+            # (commit 18afb54b6), search-only capability flags.
+            "kimi",
+            "openai-codex",
             "parallel",
             "searxng",
             "tavily",
@@ -312,3 +316,119 @@ class TestErrorResponseShapes:
     """When credentials are missing, plugins return typed errors, not raises."""
 
 
+
+
+# ---------------------------------------------------------------------------
+# OpenAI/Codex native-search marker provider — credential probe
+# ---------------------------------------------------------------------------
+
+
+class TestOpenAICodexCredentialProbe:
+    """``_has_codex_credentials`` sees profile-local AND global-root auth."""
+
+    def test_store_probe_tokens_and_pool(self) -> None:
+        from plugins.web.openai_codex.provider import _store_has_codex_credentials
+
+        assert _store_has_codex_credentials(None) is False
+        assert _store_has_codex_credentials({}) is False
+        assert _store_has_codex_credentials(
+            {"providers": {"openai-codex": {"tokens": {"access_token": " tok "}}}}
+        ) is True
+        assert _store_has_codex_credentials(
+            {"credential_pool": {"openai-codex": [{"access_token": "tok"}]}}
+        ) is True
+        # Blank / missing tokens never count.
+        assert _store_has_codex_credentials(
+            {"providers": {"openai-codex": {"tokens": {"access_token": "  "}}}}
+        ) is False
+        assert _store_has_codex_credentials(
+            {"credential_pool": {"openai-codex": [{"refresh_token": "tok"}]}}
+        ) is False
+
+    def test_profile_mode_falls_back_to_global_auth_store(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        """A profile with no local codex creds still resolves via the root."""
+        import json as _json
+
+        from plugins.web.openai_codex import provider as codex_provider
+
+        # Profile-local auth store exists but holds no openai-codex entry.
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "auth.json").write_text(
+            _json.dumps({"providers": {}, "credential_pool": {}}),
+            encoding="utf-8",
+        )
+
+        import hermes_cli.auth as auth_module
+
+        monkeypatch.setattr(
+            auth_module,
+            "_load_global_auth_store",
+            lambda: {
+                "credential_pool": {"openai-codex": [{"access_token": "tok"}]}
+            },
+        )
+        assert codex_provider._has_codex_credentials() is True
+
+        monkeypatch.setattr(auth_module, "_load_global_auth_store", dict)
+        assert codex_provider._has_codex_credentials() is False
+
+
+# ---------------------------------------------------------------------------
+# Native-search marker providers — dispatch guidance
+# ---------------------------------------------------------------------------
+
+
+class TestNativeMarkerSearchGuidance:
+    """Marker search() steers the model when the native swap is in effect."""
+
+    def test_codex_marker_guides_when_native_swap_active(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from plugins.web.openai_codex import provider as codex_provider
+
+        monkeypatch.setattr(
+            codex_provider, "_configured_search_backend", lambda: "openai-codex"
+        )
+        result = codex_provider.OpenAICodexNativeWebSearchProvider().search("q")
+        assert result["success"] is False
+        assert "server-side built-in" in result["error"]
+        assert "Do not retry" in result["error"]
+
+    def test_codex_marker_wrong_profile_error_when_not_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from plugins.web.openai_codex import provider as codex_provider
+
+        monkeypatch.setattr(
+            codex_provider, "_configured_search_backend", lambda: "firecrawl"
+        )
+        result = codex_provider.OpenAICodexNativeWebSearchProvider().search("q")
+        assert result["success"] is False
+        assert "can only run when the active inference provider" in result["error"]
+
+    def test_kimi_marker_guides_when_native_swap_active(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from plugins.web.kimi import provider as kimi_provider
+
+        monkeypatch.setattr(
+            kimi_provider, "_configured_search_backend", lambda: "kimi"
+        )
+        result = kimi_provider.KimiNativeWebSearchProvider().search("q")
+        assert result["success"] is False
+        assert "server-side built-in" in result["error"]
+        assert "Do not retry" in result["error"]
+
+    def test_kimi_marker_wrong_profile_error_when_not_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from plugins.web.kimi import provider as kimi_provider
+
+        monkeypatch.setattr(
+            kimi_provider, "_configured_search_backend", lambda: ""
+        )
+        result = kimi_provider.KimiNativeWebSearchProvider().search("q")
+        assert result["success"] is False
+        assert "can only run when the active inference" in result["error"]

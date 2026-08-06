@@ -10,6 +10,37 @@ from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse
 
 
+def _reconcile_server_tool_use_ids(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Repair mismatched ``server_tool_use`` / ``web_search_tool_result`` ids.
+
+    Kimi's ``/coding`` SSE emits ``server_tool_use.id`` as ``tool_*`` while
+    the paired ``web_search_tool_result.tool_use_id`` keeps the canonical
+    ``srvtoolu_*`` id (non-streaming responses use ``srvtoolu_*`` for both).
+    Replayed verbatim, the dangling reference fails the next request with
+    HTTP 400 "tool_call_id  is not found". Rewrite each mismatched
+    ``server_tool_use.id`` to the id its result block references, pairing in
+    order. No-op when ids already match (real Anthropic traffic).
+    """
+    pending: Optional[int] = None
+    for i, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "server_tool_use":
+            pending = i if block.get("name") == "web_search" else None
+        elif btype == "web_search_tool_result":
+            ref = block.get("tool_use_id")
+            if (
+                pending is not None
+                and isinstance(ref, str)
+                and ref.strip()
+                and blocks[pending].get("id") != ref
+            ):
+                blocks[pending] = {**blocks[pending], "id": ref}
+            pending = None
+    return blocks
+
+
 class AnthropicTransport(ProviderTransport):
     """Transport for api_mode='anthropic_messages'.
 
@@ -164,6 +195,7 @@ class AnthropicTransport(ProviderTransport):
         provider_data = {}
         if reasoning_details:
             provider_data["reasoning_details"] = reasoning_details
+        ordered_blocks = _reconcile_server_tool_use_ids(ordered_blocks)
         # Only worth carrying the ordered-blocks channel when the turn
         # actually interleaves signed thinking with tool_use — that's the
         # only shape the parallel lists reconstruct incorrectly. A turn that
@@ -179,7 +211,16 @@ class AnthropicTransport(ProviderTransport):
             isinstance(b, dict) and b.get("type") == "tool_use"
             for b in ordered_blocks
         )
-        if _has_signed_thinking and _has_tool_use:
+        # Server-executed tool blocks (Kimi native web_search_20250305) have
+        # no client-side tool_call/text counterpart at all — the parallel
+        # lists drop them entirely, so the verbatim channel is the ONLY way
+        # they survive into replay. Persist whenever one is present.
+        _has_server_tool_block = any(
+            isinstance(b, dict)
+            and b.get("type") in ("server_tool_use", "web_search_tool_result")
+            for b in ordered_blocks
+        )
+        if (_has_signed_thinking and _has_tool_use) or _has_server_tool_block:
             provider_data["anthropic_content_blocks"] = ordered_blocks
 
         return NormalizedResponse(

@@ -602,6 +602,7 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
         return bool(
             m.get("codex_reasoning_items")
             or m.get("codex_message_items")
+            or m.get("codex_web_search_items")
             or m.get("finish_reason") == "incomplete"
         )
 
@@ -3175,6 +3176,11 @@ def _msg_has_payload(msg: Dict[str, Any]) -> bool:
     # rewrites a designed-empty codex turn (July 2026: a write-time pad that
     # ignored this broke codex commentary replay in CI).
     if msg.get("codex_message_items") or msg.get("codex_reasoning_items"):
+        return True
+    if msg.get("codex_web_search_items"):
+        # A server-executed native-search turn can legitimately persist
+        # with empty visible content; its replay payload is the captured
+        # web_search_call record, so it is never wire-empty either.
         return True
     return False
 
