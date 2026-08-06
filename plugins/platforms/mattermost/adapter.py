@@ -134,7 +134,8 @@ class MattermostAdapter(BasePlatformAdapter):
         self._reconnect_task: Optional[asyncio.Task] = None
         self._closing = False
 
-        # Reply mode: "thread" to nest replies, "off" for flat messages.
+        # Reply mode: "thread" nests all replies, "off" posts flat, and
+        # "preserve" posts top-level replies flat while retaining explicit threads.
         self._reply_mode: str = (
             config.extra.get("reply_mode", "")
             or os.getenv("MATTERMOST_REPLY_MODE", "off")
@@ -208,11 +209,19 @@ class MattermostAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]],
     ) -> Optional[str]:
         """Resolve the Mattermost root_id from reply_to or metadata."""
-        if self._reply_mode != "thread":
+        # "thread" nests every response. "preserve" stays flat for top-level
+        # messages while retaining replies in an explicitly existing thread.
+        # "off" always posts flat.
+        if self._reply_mode == "off":
             return None
-        candidate = reply_to
-        if not candidate and isinstance(metadata, dict):
+        if self._reply_mode == "preserve":
+            if not isinstance(metadata, dict):
+                return None
             candidate = metadata.get("thread_id") or metadata.get("root_id")
+        else:
+            candidate = reply_to
+            if not candidate and isinstance(metadata, dict):
+                candidate = metadata.get("thread_id") or metadata.get("root_id")
         if not candidate:
             return None
         return await self._resolve_root_id(str(candidate))

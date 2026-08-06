@@ -196,6 +196,34 @@ class TestMattermostSend:
 
 
     @pytest.mark.asyncio
+    async def test_send_with_preserve_mode_keeps_explicit_thread_reply(self):
+        """Preserve mode keeps a reply in an explicitly existing thread."""
+        self.adapter._reply_mode = "preserve"
+        self.adapter._api_get = AsyncMock(return_value={"id": "root_post", "root_id": ""})
+        self.adapter._api_post = AsyncMock(return_value={"id": "post789"})
+
+        result = await self.adapter.send(
+            "channel_1", "Reply!", reply_to="current_post",
+            metadata={"thread_id": "root_post"},
+        )
+
+        assert result.success is True
+        payload = self.adapter._api_post.call_args[0][1]
+        assert payload["root_id"] == "root_post"
+
+    @pytest.mark.asyncio
+    async def test_send_with_preserve_mode_keeps_top_level_reply_flat(self):
+        """Preserve mode must not turn a top-level reply target into a thread."""
+        self.adapter._reply_mode = "preserve"
+        self.adapter._api_post = AsyncMock(return_value={"id": "post790"})
+
+        result = await self.adapter.send("channel_1", "Flat reply!", reply_to="top_level_post")
+
+        assert result.success is True
+        payload = self.adapter._api_post.call_args[0][1]
+        assert "root_id" not in payload
+
+    @pytest.mark.asyncio
     async def test_progress_send_with_invalid_thread_root_never_falls_back_flat(self):
         """Tool/status/progress bubbles must stay quiet when the thread is broken."""
         self.adapter._reply_mode = "thread"
